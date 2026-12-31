@@ -1,0 +1,33 @@
+name: chargen
+# Generates the Mr Stick character sheet (poses on a plain background), cuts the
+# background out with rembg, and uploads the transparent PNGs as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: base seed
+        required: false
+        default: "11"
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet requests pillow
+      - name: generate poses
+        env:
+          SEED: ${{ inputs.seed }}
+        run: python scripts/char_gen.py
+      - name: cut out
+        run: |
+          pip install --quiet "rembg[cpu]" onnxruntime || echo "REMBG_INSTALL_FAILED"
+          python scripts/char_cut.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: charsheet
+          path: out/char/*
+          if-no-files-found: warn

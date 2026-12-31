@@ -1,0 +1,72 @@
+name: upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "factory run id that holds the video artifact"
+        required: true
+        type: string
+      meta:
+        description: "path to the metadata json in this repo"
+        required: true
+        type: string
+      thumb:
+        description: "path to the supplied thumbnail in this repo"
+        required: true
+        type: string
+      privacy:
+        description: "public or private"
+        default: "public"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install --quiet -r requirements.txt
+
+      - name: Fetch the rendered video
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p out
+          ART=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}/artifacts" \
+            | python -c "import json,sys; a=json.load(sys.stdin)['artifacts']; print(next((x['id'] for x in a if x['name']=='short'), a[0]['id']))")
+          curl -s -L -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$ART/zip" -o /tmp/short.zip
+          unzip -o -q /tmp/short.zip -d /tmp/art
+          cp $(find /tmp/art -name video.mp4 | head -1) out/video.mp4
+          ls -la out/
+
+      - name: Upload to YouTube with his thumbnail
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          YT_PRIVACY: ${{ inputs.privacy }}
+          META_FILE: ${{ inputs.meta }}
+          THUMB_FILE: ${{ inputs.thumb }}
+        run: python scripts/upload_youtube.py
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upload-result
+          path: out/result.json
+          if-no-files-found: warn
+          retention-days: 7

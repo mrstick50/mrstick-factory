@@ -1,0 +1,191 @@
+name: factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      idea:
+        description: "فكرة الفيديو"
+        required: true
+        type: string
+      chat_id:
+        description: "Telegram chat id"
+        required: false
+        type: string
+        default: ""
+      idea_key:
+        description: "pump, pump_ar, sleep ... which stage and script to use"
+        required: false
+        type: string
+        default: "pump"
+      notify:
+        description: "1 = send the file to Telegram, 0 = keep it for review only"
+        required: false
+        type: string
+        default: "1"
+      shards:
+        description: "how many parallel render shards"
+        required: false
+        type: string
+        default: "4"
+
+permissions:
+  contents: write
+  models: read
+  actions: read
+
+concurrency:
+  group: factory
+  cancel-in-progress: false
+
+env:
+  IDEA: ${{ inputs.idea }}
+  IDEA_KEY: ${{ inputs.idea_key }}
+  NOTIFY: ${{ inputs.notify }}
+  TELEGRAM_CHAT_ID: ${{ inputs.chat_id }}
+  TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+  YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+  YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+  YT_PRIVACY: private
+  RENDERER: "3d"
+  THUMBNAIL: "0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          ffmpeg -version | head -1
+      - run: pip install --quiet -r requirements.txt
+      - name: Write the script, voice, music and props
+        run: |
+          python scripts/explainer_script.py
+          python scripts/tts.py
+          python scripts/music.py
+          python scripts/audio_mix.py
+          python scripts/explainer_props.py
+          python - <<'PY'
+          import json
+          p = json.load(open("out/props.json"))
+          frames = int(round(p["totalSeconds"] * p.get("fps", 30)))
+          json.dump({"frames": frames, "fps": p.get("fps", 30), "seconds": p["totalSeconds"]}, open("out/frames.json", "w"))
+          print("frames:", frames)
+          PY
+      - name: Save the voice cache
+        if: always()
+        run: |
+          git config user.email "bot@mrstick.local"
+          git config user.name "mrstick bot"
+          git add state/tts || true
+          git commit -q -m "voice cache [skip ci]" || echo "nothing new"
+          git pull --rebase -q origin main || true
+          git push -q origin main || echo "push skipped"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prep
+          path: |
+            out/
+            public/generated/
+          retention-days: 2
+
+  shard:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: .
+      - name: Render this shard
+        run: |
+          set -e
+          TOTAL=$(python -c "import json;print(json.load(open('out/frames.json'))['frames'])")
+          RANGE=$(python scripts/shard_range.py "$TOTAL" ${{ matrix.shard }} ${{ inputs.shards }})
+          echo "shard ${{ matrix.shard }} frames $RANGE of $TOTAL"
+          npx remotion render src/index.ts Explainer3D "out/shard_${{ matrix.shard }}.mp4" \
+            --props=out/props.json --frames="$RANGE" --codec=h264 --crf=20 \
+            --concurrency=4 --gl=swangle --log=info
+          test -s "out/shard_${{ matrix.shard }}.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/shard_*.mp4
+          retention-days: 2
+
+  join:
+    needs: [prepare, shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          ffmpeg -version | head -1
+      - run: pip install --quiet -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+          merge-multiple: true
+      - name: Join the shards and verify
+        run: |
+          set -e
+          ls -la shards
+          : > list.txt
+          for i in $(seq 0 $(( ${{ inputs.shards }} - 1 ))); do
+            test -s "shards/shard_$i.mp4" || { echo "missing shard $i"; exit 1; }
+            echo "file '$PWD/shards/shard_$i.mp4'" >> list.txt
+          done
+          ffmpeg -y -loglevel error -f concat -safe 0 -i list.txt -c copy out/video.mp4
+          EXPECTED=$(python -c "import json;print(json.load(open('out/frames.json'))['frames'])")
+          GOT=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 out/video.mp4)
+          echo "frames expected $EXPECTED got $GOT"
+          if [ "$EXPECTED" != "$GOT" ]; then echo "FRAME COUNT MISMATCH"; exit 1; fi
+          python scripts/verify_video.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: short
+          path: |
+            out/video.mp4
+            out/script.json
+            out/props.json
+            out/verify.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Tell him if something broke
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os, requests
+          tok = os.environ.get("TELEGRAM_BOT_TOKEN","")
+          chat = os.environ.get("TELEGRAM_CHAT_ID","")
+          if tok and chat and os.environ.get("NOTIFY","1") == "1":
+              requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                json={"chat_id": chat, "text": "⚠️ حصلت مشكلة في الفيديو ده. هحاول تصلحها."}, timeout=30)
+          PY

@@ -1,0 +1,53 @@
+name: blender-proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "EEVEE or CYCLES"
+        default: "EEVEE"
+        type: string
+      frames:
+        description: "frames to time"
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blender
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq blender xvfb libegl1 libgl1 mesa-utils || true
+          blender --version | head -3
+
+      - name: Build and render the toon pump
+        run: |
+          mkdir -p out/blender
+          ENGINE="${{ inputs.engine }}"
+          FRAMES="${{ inputs.frames }}"
+          set +e
+          xvfb-run -a blender -b -noaudio -P blender/pump_scene.py -- "$ENGINE" "$PWD/out/blender" "$FRAMES" 2>&1 | tee out/blender/render.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" != "0" ] && [ "$ENGINE" = "EEVEE" ]; then
+            echo "EEVEE failed on the runner, falling back to Cycles"
+            xvfb-run -a blender -b -noaudio -P blender/pump_scene.py -- CYCLES "$PWD/out/blender" "$FRAMES" 2>&1 | tee -a out/blender/render.log
+          fi
+          ls -la out/blender | head
+          cat out/blender/timing.json || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-proof
+          path: out/blender
+          if-no-files-found: warn
+          retention-days: 7
